@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import html
 import math
-import time
 from typing import Any, Callable
 
 import numpy as np
@@ -13,8 +11,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from math_utils import parse_function
-from solvers import bisection, fixed_point, newton, secant
+from math_utils import ExpressionError, parse_function, safe_evaluate, validate_expression
+from solvers import SolverResult, bisection, fixed_point, newton, secant
 
 # ══════════════════════════════════════════════════════
 #  THEME — Deep Navy + Neon Violet/Mint/Coral Palette
@@ -66,66 +64,10 @@ PRESET_NOTES_COLOR = {
     "BIS+FP FAIL": DANGER,
 }
 
-ALLOWED_FUNCS = {"sin", "cos", "tan", "exp", "log", "sqrt"}
-ALLOWED_CONSTS = {"x", "pi", "e"}
-ALLOWED_AST_NODES = (
-    ast.Expression,
-    ast.BinOp,
-    ast.UnaryOp,
-    ast.Call,
-    ast.Name,
-    ast.Constant,
-    ast.Add,
-    ast.Sub,
-    ast.Mult,
-    ast.Div,
-    ast.Pow,
-    ast.Mod,
-    ast.UAdd,
-    ast.USub,
-    ast.Load,
-)
-
 
 # ══════════════════════════════════════════════════════
 #  VALIDATION & SAFE SOLVER ENGINE
 # ══════════════════════════════════════════════════════
-
-def validate_expression(expr: str) -> tuple[bool, str]:
-    """Validate mathematical syntax and restrict symbols to safe math operations."""
-    cleaned = expr.strip()
-    if not cleaned:
-        return False, "Please enter a mathematical expression for f(x)."
-
-    try:
-        tree = ast.parse(cleaned, mode="eval")
-    except SyntaxError as exc:
-        return False, f"Invalid syntax in f(x): {exc.msg}."
-
-    for node in ast.walk(tree):
-        if not isinstance(node, ALLOWED_AST_NODES):
-            return False, f"Unsupported expression construct: {type(node).__name__}."
-        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)):
-            return False, "Only numeric constants are allowed in f(x)."
-        if isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or node.func.id not in ALLOWED_FUNCS:
-                return False, f"Only functions {sorted(ALLOWED_FUNCS)} may be called."
-            if node.keywords or len(node.args) != 1:
-                return False, f"Function '{node.func.id}' requires exactly 1 positional argument."
-        if isinstance(node, ast.Name):
-            if node.id not in ALLOWED_FUNCS and node.id not in ALLOWED_CONSTS:
-                return (
-                    False,
-                    f"Unknown identifier '{node.id}'. Allowed: x, pi, e, and {sorted(ALLOWED_FUNCS)}.",
-                )
-
-    call_func_nodes = {node.func for node in ast.walk(tree) if isinstance(node, ast.Call)}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id in ALLOWED_FUNCS and node not in call_func_nodes:
-            return False, f"Function '{node.id}' must be called with parentheses, e.g. {node.id}(x)."
-
-    return True, ""
-
 
 def validate_inputs(
     expr: str,
@@ -139,9 +81,10 @@ def validate_inputs(
     selected_methods: list[str],
 ) -> tuple[bool, str, dict[str, Any]]:
     """Validate all user inputs before running numerical solvers."""
-    ok, msg = validate_expression(expr)
-    if not ok:
-        return False, msg, {}
+    try:
+        validate_expression(expr)
+    except ExpressionError as exc:
+        return False, str(exc), {}
 
     try:
         eps = float(str(eps_str).strip())
@@ -181,31 +124,19 @@ def validate_inputs(
     }
 
 
-def _safe_eval(f: Callable[[float], Any], x: float) -> float | None:
-    """Evaluate f(x) safely, returning None on domain, overflow, or non-finite values."""
-    try:
-        with np.errstate(all="ignore"):
-            val = f(float(x))
-        if isinstance(val, complex):
-            return None
-        val_f = float(val)
-        return val_f if math.isfinite(val_f) else None
-    except Exception:
-        return None
-
-
-def _fail_result(method: str, reason: str, elapsed_ms: float = 0.0) -> dict[str, Any]:
+def _result_to_dict(method: str, res: SolverResult) -> dict[str, Any]:
+    """Map a SolverResult instance to the dashboard result dictionary."""
     return {
         "method": method,
-        "converged": False,
-        "status": "Failed",
-        "reason": reason,
-        "root": None,
-        "residual": None,
-        "iters": 0,
-        "history": [],
-        "t_history": [],
-        "elapsed_ms": elapsed_ms,
+        "converged": res.converged,
+        "status": "Converged" if res.converged else "Failed",
+        "reason": res.message,
+        "root": res.root if res.converged else None,
+        "residual": res.residual if res.converged else None,
+        "iters": res.iterations,
+        "history": [float(h) for h in res.history],
+        "t_history": [float(t) for t in res.time_history],
+        "elapsed_ms": float(res.elapsed_ms),
     }
 
 
@@ -220,102 +151,15 @@ def run_method_safe(
     alpha: float,
     max_iter: int,
 ) -> dict[str, Any]:
-    """Run one solver from solvers.py with precondition guards and strict convergence checks."""
-    # Precondition checks prevent silent NaN bypasses or runtime errors in solvers.py
-    if method == "Bisection":
-        if a >= b:
-            return _fail_result(method, "Invalid bracket: require a < b.")
-        fa = _safe_eval(f, a)
-        fb = _safe_eval(f, b)
-        if fa is None or fb is None:
-            return _fail_result(method, "Domain error: f(a) or f(b) is undefined or non-finite.")
-        if fa * fb >= 0:
-            return _fail_result(method, "No sign change on [a, b] (f(a)·f(b) ≥ 0).")
-        if (b - a) / 2.0 <= eps:
-            return _fail_result(method, "Initial half-width (b − a)/2 is already ≤ ε.")
-    elif method == "Secant":
-        if x0 == x1:
-            return _fail_result(method, "Initial guesses x₀ and x₁ must be distinct.")
-    elif method == "Fixed-Point":
-        if alpha == 0.0:
-            return _fail_result(method, "Relaxation parameter α cannot be 0.")
-
-    runners = {
+    """Run one solver from solvers.py and return a normalized result dict."""
+    runners: dict[str, Callable[[], SolverResult]] = {
         "Bisection": lambda: bisection(f, a, b, eps, max_iter),
         "Newton": lambda: newton(f, x0, eps, max_iter),
         "Secant": lambda: secant(f, x0, x1, eps, max_iter),
         "Fixed-Point": lambda: fixed_point(f, x0, alpha, eps, max_iter),
     }
-
-    t0 = time.perf_counter()
-    try:
-        with np.errstate(all="ignore"):
-            root, iters, history, t_history = runners[method]()
-    except Exception as exc:
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return _fail_result(method, f"Evaluation error: {exc}", elapsed_ms)
-
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    # Strict post-run verification: never treat divergence, early break, or max_iter exit as success
-    if root is None or isinstance(root, complex):
-        return _fail_result(method, "Did not converge.", elapsed_ms)
-
-    try:
-        root_f = float(root)
-    except (TypeError, ValueError):
-        return _fail_result(method, "Returned non-numeric root.", elapsed_ms)
-
-    if not math.isfinite(root_f):
-        return _fail_result(method, "Diverged to a non-finite value.", elapsed_ms)
-
-    if not history:
-        return _fail_result(
-            method,
-            "Stopped before completing an iteration (near-zero derivative or flat slope).",
-            elapsed_ms,
-        )
-
-    if method in ("Newton", "Secant") and len(history) != iters:
-        return _fail_result(
-            method,
-            "Stopped early due to near-zero derivative or flat secant slope.",
-            elapsed_ms,
-        )
-
-    last_err = history[-1]
-    if not isinstance(last_err, (int, float, np.floating)) or not math.isfinite(float(last_err)):
-        return _fail_result(method, "Step error became undefined / non-finite.", elapsed_ms)
-
-    if method == "Bisection":
-        converged = (float(last_err) / 2.0) <= eps
-    else:
-        converged = float(last_err) < eps
-
-    if not converged:
-        return _fail_result(
-            method,
-            f"Did not reach tolerance ε = {eps:.1e} within {max_iter} iterations.",
-            elapsed_ms,
-        )
-
-    f_root = _safe_eval(f, root_f)
-    if f_root is None:
-        return _fail_result(method, "Residual f(root) is undefined or non-finite.", elapsed_ms)
-
-    residual = abs(f_root)
-    return {
-        "method": method,
-        "converged": True,
-        "status": "Converged",
-        "reason": "",
-        "root": root_f,
-        "residual": residual,
-        "iters": int(iters),
-        "history": [float(h) for h in history],
-        "t_history": [float(t) for t in t_history],
-        "elapsed_ms": elapsed_ms,
-    }
+    res = runners[method]()
+    return _result_to_dict(method, res)
 
 
 def run_benchmark(params: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -361,8 +205,8 @@ def generate_recommendation(
     xs_check = np.linspace(lo, hi, 50)
     diffs: list[float] = []
     for xi in xs_check:
-        f_plus = _safe_eval(f, float(xi) + 1e-5)
-        f_minus = _safe_eval(f, float(xi) - 1e-5)
+        f_plus, _ = safe_evaluate(f, float(xi) + 1e-5)
+        f_minus, _ = safe_evaluate(f, float(xi) - 1e-5)
         if f_plus is not None and f_minus is not None:
             diffs.append(abs((f_plus - f_minus) / 2e-5))
 
@@ -439,11 +283,16 @@ def build_convergence_iter_chart(results: dict[str, dict[str, Any]]) -> go.Figur
     for method, res in results.items():
         if not res["converged"] or not res["history"]:
             continue
-        safe = [h for h in res["history"] if h > 0]
-        if not safe:
+        points = [
+            (idx, h)
+            for idx, h in enumerate(res["history"], start=1)
+            if math.isfinite(h) and h > 0.0
+        ]
+        if not points:
             continue
+        iters = [p[0] for p in points]
+        safe = [p[1] for p in points]
         log_err = np.log10(safe)
-        iters = list(range(1, len(log_err) + 1))
         col = METHOD_COLORS[method]
         fig.add_trace(
             go.Scatter(
@@ -472,11 +321,16 @@ def build_convergence_time_chart(results: dict[str, dict[str, Any]]) -> go.Figur
     for method, res in results.items():
         if not res["converged"] or not res["history"]:
             continue
-        safe = [h for h in res["history"] if h > 0]
-        if not safe:
+        points = [
+            (t, h)
+            for h, t in zip(res["history"], res["t_history"])
+            if math.isfinite(h) and h > 0.0 and math.isfinite(t)
+        ]
+        if not points:
             continue
+        times = [p[0] for p in points]
+        safe = [p[1] for p in points]
         log_err = np.log10(safe)
-        times = res["t_history"][: len(log_err)]
         col = METHOD_COLORS[method]
         fig.add_trace(
             go.Scatter(
@@ -519,7 +373,10 @@ def build_function_chart(
     margin = max(span * 0.35, 0.5)
     xs = np.linspace(lo_x - margin, hi_x + margin, 700)
 
-    ys = np.array([val if (val := _safe_eval(f, float(xi))) is not None else np.nan for xi in xs], dtype=float)
+    ys = np.array(
+        [val if (val := safe_evaluate(f, float(xi))[0]) is not None else np.nan for xi in xs],
+        dtype=float,
+    )
     finite_mask = np.isfinite(ys)
     has_finite = bool(np.any(finite_mask))
 
@@ -561,7 +418,7 @@ def build_function_chart(
         if not res["converged"] or res["root"] is None:
             continue
         root = res["root"]
-        fy = _safe_eval(f, root)
+        fy, _ = safe_evaluate(f, root)
         if fy is None:
             continue
         col = METHOD_COLORS[method]
@@ -664,18 +521,21 @@ def build_report_markdown(
 
     for method, res in results.items():
         if res["converged"]:
-            star = " (Fastest ★)" if min_iters is not None and res["iters"] == min_iters else ""
+            star = " (Fewest Iters ★)" if min_iters is not None and res["iters"] == min_iters else ""
+            final_err = f"{res['history'][-1]:.3e}" if res["history"] else "— (0 iters)"
             lines.append(f"### {method}{star}")
-            lines.append(f"- **Status:** Converged")
+            lines.append("- **Status:** Converged")
+            lines.append(f"- **Details:** {res['reason']}")
             lines.append(f"- **Estimated Root:** `{res['root']:.10f}`")
             lines.append(f"- **Residual |f(root)|:** `{res['residual']:.3e}`")
             lines.append(f"- **Iterations:** `{res['iters']}`")
             lines.append(f"- **Execution Time:** `{res['elapsed_ms']:.4f} ms`")
-            lines.append(f"- **Final Step Error:** `{res['history'][-1]:.3e}`")
+            lines.append(f"- **Final Step Error:** `{final_err}`")
         else:
             lines.append(f"### {method}")
-            lines.append(f"- **Status:** Failed")
+            lines.append("- **Status:** Failed")
             lines.append(f"- **Reason:** {res['reason']}")
+            lines.append(f"- **Iterations Completed:** `{res['iters']}`")
             lines.append(f"- **Execution Time:** `{res['elapsed_ms']:.4f} ms`")
         lines.append("")
 
@@ -928,10 +788,10 @@ def _render_method_cards(results: dict[str, dict[str, Any]]) -> None:
                     unsafe_allow_html=True,
                 )
             else:
-                is_fastest = min_iters is not None and res["iters"] == min_iters
+                is_fewest = min_iters is not None and res["iters"] == min_iters
                 badge = (
-                    f"<span class='ns-badge' style='background:rgba(52,211,153,0.18); color:{SUCCESS};'>★ FASTEST</span>"
-                    if is_fastest
+                    f"<span class='ns-badge' style='background:rgba(52,211,153,0.18); color:{SUCCESS};'>★ FEWEST ITERS</span>"
+                    if is_fewest
                     else ""
                 )
                 st.markdown(
@@ -952,26 +812,29 @@ def _render_method_cards(results: dict[str, dict[str, Any]]) -> None:
 def _render_kpi_strip(results: dict[str, dict[str, Any]]) -> None:
     converged = [r for r in results.values() if r["converged"]]
     total_run = len(results)
+    fewest_label = "—"
     fastest_label = "—"
     best_res_label = "—"
     if converged:
-        fastest = min(converged, key=lambda r: (r["iters"], r["elapsed_ms"]))
-        fastest_label = f"{fastest['method']} ({fastest['iters']} iters)"
+        fewest = min(converged, key=lambda r: (r["iters"], r["elapsed_ms"]))
+        fewest_label = f"{fewest['method']} ({fewest['iters']} iters)"
+        fastest = min(converged, key=lambda r: r["elapsed_ms"])
+        fastest_label = f"{fastest['method']} ({fastest['elapsed_ms']:.3f} ms)"
         best_res = min(converged, key=lambda r: r["residual"])
         best_res_label = f"{best_res['residual']:.2e}"
-    total_ms = sum(r["elapsed_ms"] for r in results.values())
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Methods Converged", f"{len(converged)} / {total_run}")
-    k2.metric("Fewest Iterations", fastest_label)
-    k3.metric("Lowest |f(root)|", best_res_label)
-    k4.metric("Total Compute Time", f"{total_ms:.3f} ms")
+    k2.metric("Fewest Iterations", fewest_label)
+    k3.metric("Fastest Runtime", fastest_label)
+    k4.metric("Lowest |f(root)|", best_res_label)
 
 
 def _render_comparison_table(results: dict[str, dict[str, Any]]) -> None:
     rows = []
     for method, res in results.items():
         if res["converged"]:
+            final_err = f"{res['history'][-1]:.3e}" if res["history"] else "— (0 iters)"
             rows.append(
                 {
                     "Method": method,
@@ -980,8 +843,8 @@ def _render_comparison_table(results: dict[str, dict[str, Any]]) -> None:
                     "|f(Root)|": f"{res['residual']:.3e}",
                     "Iterations": str(res["iters"]),
                     "Time (ms)": round(res["elapsed_ms"], 4),
-                    "Final Step Error": f"{res['history'][-1]:.3e}",
-                    "Notes": "Within tolerance",
+                    "Final Step Error": final_err,
+                    "Notes": res["reason"] or "Within tolerance",
                 }
             )
         else:
@@ -991,7 +854,7 @@ def _render_comparison_table(results: dict[str, dict[str, Any]]) -> None:
                     "Status": "❌ Failed",
                     "Estimated Root": "—",
                     "|f(Root)|": "—",
-                    "Iterations": "—",
+                    "Iterations": str(res["iters"]) if res["iters"] > 0 else "—",
                     "Time (ms)": round(res["elapsed_ms"], 4),
                     "Final Step Error": "—",
                     "Notes": res["reason"],
